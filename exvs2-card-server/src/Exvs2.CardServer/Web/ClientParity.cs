@@ -1435,6 +1435,7 @@ public sealed partial class ClientParity : IAsyncDisposable
     /// ready checks do not stack).</summary>
     public async Task ReadyAsync(bool externalLm, CancellationToken ct, bool delayForCabs = false, bool withoutLm = false, bool warnLmOff = true)
     {
+        if (_rt.Lm.Viewer is not null) throw new GameFolderException("Stop watching on Replays before starting a cab.");
         if (!_rt.Started || _rt.Server is null) throw new GameFolderException("The card server isn't running yet, so cabs can't start.");
         if (withoutLm) return;
         var st = _rt.Lm.Status();
@@ -2290,7 +2291,7 @@ public sealed partial class ClientParity : IAsyncDisposable
             }));
         });
 
-        // ---- operator: replays (read-only) ----
+        // ---- operator: replays ----
         app.MapGet("/api/op/replays", (HttpContext h) =>
         {
             Op(h);
@@ -2317,7 +2318,7 @@ public sealed partial class ClientParity : IAsyncDisposable
                 }),
                 ownerDownloads = rt.Settings.ReplayDownloadsForOwners,
                 me = me is null ? null : new { name = PlayerListClient.CleanName(ctx.Cards.FindById(me.CardId)?.Name) },
-                watch = p.ReplayWatchView(rt),
+                watch = ReplayWatchView(rt),
             });
         });
 
@@ -2360,33 +2361,32 @@ public sealed partial class ClientParity : IAsyncDisposable
             return Ok(new { preview = false, copied = backup is not null, plan });
         });
 
-        // [EXV-51] Watch a replay: the built-in stand-in LM offers this one replay (ULG 24 role 2) to a cab that boots, and sends
-        // it if the cab asks. Read-only for game folders: nothing is written into 29/replay_store. Refused while a cab runs.
+        app.MapGet("/api/op/replays/watch", (HttpContext h) =>
+        {
+            Op(h);
+            return Ok(new { watch = ReplayWatchView(rt) });
+        });
+
+        // The official LM reads the replay list in its own working directory at startup.
         app.MapPost("/api/op/replays/watch", async (HttpContext h) =>
         {
             Op(h); Write(h);
             var b = await Body<ReplayWatchBody>(h);
             var f = G(() => rt.Games.Find(b.Folder ?? ""));
             var path = ReplayStore.FilePath(f.Path, b.File ?? "") ?? throw new ApiException(404, "no_replay", "That replay isn't there.");
+            if (p.Cabs.Starting) throw new ApiException(409, "cab_running", "Cabs are starting. Close them before watching.");
             if (RunningCabs(rt) is { Count: > 0 } running)
                 throw new ApiException(409, "cab_running", $"Close {(running.Count == 1 ? running[0] : "the running cabs")} first, then press Watch.");
-            byte[] body;
-            try { body = Exvs2LmStandin.Replays.WatchStore.LoadBody(path); }
-            catch (Exception ex) when (ex is Exvs2LmStandin.Replays.Svd1Exception or IOException or UnauthorizedAccessException)
-            { throw new ApiException(409, "unreadable", "That replay couldn't be read. Nothing was changed."); }
-            if (body.Length <= Exvs2LmStandin.Replays.Svd1.InnerHeaderLength)
-                throw new ApiException(409, "unreadable", "That replay is empty. Nothing was changed.");
-            var why = await rt.Lm.SetWatchReplayAsync(body, restart: true, h.RequestAborted);
+            if (rt.ProcessBlockers(fresh: true).Any(x => x.Kind == Local.Update.BlockerKind.Lm))
+                throw new ApiException(409, "lm", "Close the running official LM before watching a replay.");
+            var exe = Path.Combine(f.Path, LmSettings.OfficialExeName);
+            if (!File.Exists(exe)) throw new ApiException(409, "lm", $"Watch needs {LmSettings.OfficialExeName} in {f.Name}.");
+            if (p.Cabs.GameExes.EvaluateLm(exe, requireOfficial: true) is { Kind: GameExeTrust.Kind.Block } verdict)
+                throw new ApiException(409, "lm", verdict.Message ?? "Watch needs the original official LM.");
+            var why = await rt.Lm.WatchAsync(f.Name, f.Path, Path.GetFileName(path), h.RequestAborted);
             if (why is not null) throw new ApiException(409, "lm", why);
-            var lm = rt.Lm.Status();
-            if (lm.State != LmState.Running)
-            {
-                await rt.Lm.SetWatchReplayAsync(null, restart: false);
-                throw new ApiException(409, "lm_not_running", "The built-in stand-in LM isn't running. Start it on the Cabs page, then press Watch again.");
-            }
-            lock (p.WatchGate) p._watch = new ReplayWatchChoice(f.Name, Path.GetFileName(path));
-            rt.Log.Info("replays", $"Watch a replay is on for one replay from {f.Name}. The built-in LM offers it to the next cab that boots.");
-            return Ok(new { watch = p.ReplayWatchView(rt), message = WatchReadyText });
+            rt.Log.Info("replays", $"Started the official LM viewer for {f.Name}.");
+            return Ok(new { watch = ReplayWatchView(rt), message = WatchReadyText });
         });
 
         app.MapPost("/api/op/replays/watch/stop", async (HttpContext h) =>
@@ -2394,23 +2394,15 @@ public sealed partial class ClientParity : IAsyncDisposable
             Op(h); Write(h);
             if (RunningCabs(rt) is { Count: > 0 } running)
                 throw new ApiException(409, "cab_running", $"Close {(running.Count == 1 ? running[0] : "the running cabs")} first, then stop watching.");
-            await rt.Lm.SetWatchReplayAsync(null, restart: true, h.RequestAborted);
-            lock (p.WatchGate) p._watch = null;
-            rt.Log.Info("replays", "Watch a replay is off. The built-in LM is back to normal.");
-            return Ok(new { watch = p.ReplayWatchView(rt), message = "Stopped watching. The built-in LM is back to normal." });
+            if (await rt.Lm.StopWatchingAsync() is { } why) throw new ApiException(409, "lm", why);
+            return Ok(new { watch = ReplayWatchView(rt), message = "Stopped watching." });
         });
     }
 }
 
-/// <summary>[EXV-51] The replay the built-in LM is set to offer for watching.</summary>
-public sealed record ReplayWatchChoice(string Folder, string File);
-
 public sealed partial class ClientParity
 {
-    private readonly object WatchGate = new();
-    private ReplayWatchChoice? _watch;
-
-    public const string WatchReadyText = "Ready to watch. Start one cab with Play, then in the game open Replay → Local and pick the replay.";
+    public const string WatchReadyText = "In the official LM window, confirm (Z) at each screen: title → menu → replay → first battle. No cab needed.";
 
     /// <summary>Game folders whose cab is running (display names).</summary>
     private static List<string> RunningCabs(ClientRuntime rt)
@@ -2425,21 +2417,8 @@ public sealed partial class ClientParity
         return list;
     }
 
-    /// <summary>What the Replays page shows about watching: the chosen replay, or null. Cleared if the built-in LM stopped
-    /// or was switched to another program, so the page never says a replay is offered when it isn't.</summary>
-    private object? ReplayWatchView(ClientRuntime rt)
-    {
-        ReplayWatchChoice? w;
-        lock (WatchGate) w = _watch;
-        if (w is null) return null;
-        var lm = rt.Lm.Status();
-        if (rt.Lm.WatchReplayBody is null || lm.State != LmState.Running || lm.Mode is not (LmMode.Local or LmMode.Relay))
-        {
-            lock (WatchGate) _watch = null;
-            return null;
-        }
-        return new { folder = w.Folder, file = w.File, message = WatchReadyText };
-    }
+    private static object? ReplayWatchView(ClientRuntime rt) => rt.Lm.Viewer is { } w
+        ? new { folder = w.Folder, file = w.File, message = WatchReadyText } : null;
 }
 
 /// <summary>[2026-12-06 integrity gate] What the web UI draws: banner lines and the failing cabs.</summary>

@@ -36,7 +36,7 @@ Join the [EXVS2 matchmaking Discord](https://discord.gg/YENXAmjkYX) for help, gu
 - **Card editor** with a familiar Customize and Player settings layout.
 - **Arcade-style class progression.**
 - **Stats, battle history and leaderboards**, with match labels and filters.
-- **Replays.**
+- **Replays.** Close all cabs and any external LM, then choose **Replays → Watch**. The Client temporarily stops its built-in LM and starts `vsac29_Release_LM.exe` from the replay's own game folder. In that window press confirm (default **Z**) once at each screen: title, menu, replay, then the first battle in the list. Watch moves the selection to the front of `29\replay_store\replay_list.json` (previous list backed up under `data\replay-backups`); it never rewrites the `.bin`. Close the viewer or click **Stop watching** to resume the previous LM. No cab or matchmaking session is needed.
 - **Import** from older servers and databases without losing stats or creating duplicate leaderboard entries.
 
 ### Extras

@@ -2,7 +2,6 @@
 // [2026-11-22] Replays page: tabs (Replays · Search · Uploads), date range + "My matches" filters, player search,
 // suit pictures in the opened replay only (loaded at runtime from the operator's image folder via /api/img, with a
 // name tile when the picture isn't there; never shipped with the Client), and best-guess links to Match history.
-// Read-only: replay files and the replay list are never changed here.
 // [2026-11-24] Four team/opponent name boxes (Teammate 1, Teammate 2, Opponent 1, Opponent 2) on Replays and Search.
 // Team boxes match the signed-in player's own team when that player is in the replay; otherwise either team can be
 // Team 1. Each box suggests players who appear in replays that already fit the other boxes, the date range and My
@@ -87,11 +86,10 @@
       : el("p", { class: "hint", text: "No match history found for this replay. Only results saved on this Client can be linked, matched by time and suit." }));
     box.append(el("p", { class: "hint", text: `${x.file}${x.size ? " · " + Math.round(x.size / 1024) + " KB" : ""}${x.spot ? " · store " + x.spot : ""} ${x.stage > 0 ? " · stage #" + x.stage : ""}${x.gameVersion ? " · game " + x.gameVersion : ""}` }));
     if (x.onDisk && window.exvs2ReplayActs) box.append(window.exvs2ReplayActs(folder, x.file, data.folders.map(o => o.folder).filter(n => n !== folder)));
-    // [EXV-51] Watch: the built-in LM offers this replay to the next cab that boots. One button; the line above the list says what to do next.
     if (x.onDisk) {
       const on = isWatched(folder, x.file);
       box.append(el("div", { class: "row rwatch" }, el("button", { type: "button", class: on ? "ghost" : "", text: on ? "Stop watching" : "Watch",
-        title: on ? "Stop offering this replay. The built-in LM goes back to normal." : "Watch this replay in the game. Close any running cab first.",
+        title: on ? "Close the viewer and restore the previous LM." : "Close all cabs first. Watch temporarily replaces the built-in LM with the official LM.",
         onclick: e => busy(e.target, async () => {
           const r = on ? await api("/api/op/replays/watch/stop", {}) : await api("/api/op/replays/watch", { folder, file: x.file });
           data.watch = r.watch; drawWatch(); banner(r.message || "");
@@ -100,16 +98,26 @@
     }
     return box;
   }
-  // [EXV-51] Watch a replay: banner above the list while one replay is offered.
   const isWatched = (folder, file) => !!(data && data.watch && data.watch.folder === folder && data.watch.file === file);
+  let watchTimer;
   function drawWatch() {
+    clearTimeout(watchTimer);
     let box = $("#rwatch");
     if (!box) { box = el("div", { id: "rwatch" }); const probs = $("#rprobs"); if (probs) probs.after(box); }
     const w = data && data.watch;
     if (!w) { box.replaceChildren(); return; }
+    watchTimer = setTimeout(async () => {
+      try {
+        const r = await api("/api/op/replays/watch");
+        if (data.watch !== w) return;
+        data.watch = r.watch;
+        if (!r.watch) redraw();
+      } catch (err) { banner(err.message); }
+      drawWatch();
+    }, 5000);
     box.replaceChildren(el("p", { class: "banner" },
-      el("b", { text: "Watching a replay. " }),
-      el("span", { text: w.message || "Start one cab with Play, then in the game open Replay → Local and pick the replay." }), " ",
+      el("b", { text: `${w.folder} · ${w.file} ` }),
+      el("span", { text: w.message }), " ",
       el("button", { type: "button", class: "ghost", text: "Stop watching", onclick: e => busy(e.target, async () => {
         const r = await api("/api/op/replays/watch/stop", {}); data.watch = r.watch; drawWatch(); banner(r.message || ""); redraw();
       }) })));

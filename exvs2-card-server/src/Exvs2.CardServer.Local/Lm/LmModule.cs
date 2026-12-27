@@ -8,7 +8,9 @@ using System.Text.Json;
 using System.Text.Json.Serialization;
 using Exvs2.CardServer.Local.GameFiles;
 using Exvs2.CardServer.Local.Logging;
+using Exvs2.CardServer.Local.Parity;
 using Exvs2LmStandin.Discovery;
+using Exvs2LmStandin.Replays;
 using Exvs2LmStandin.Relay;
 using Exvs2LmStandin.Session;
 
@@ -357,10 +359,9 @@ public sealed partial class LmModule : IAsyncDisposable
     public DateTimeOffset? ExeReadyAt { get; private set; }
     private int? _exePid;
 
-    /// <summary>[EXV-51] Watch a replay: the svd1 body the built-in LM offers to a cab that boots (ULG 24 role 2), or null
-    /// for the normal LM. In memory only. A restart of the built-in LM (for example when it follows the cabs' LM address)
-    /// keeps it, because every start reads this field.</summary>
-    public byte[]? WatchReplayBody { get; private set; }
+    private sealed record ReplayViewer(string Folder, string File, LmSettings Previous, bool Restart);
+    private volatile ReplayViewer? _viewer;
+    public (string Folder, string File)? Viewer => _viewer is { } v ? (v.Folder, v.File) : null;
 
     /// <summary>[2026-11-24] The last replay the built-in LM received (saved or not), for status.</summary>
     public Exvs2LmStandin.Replays.ReplaySaveResult? LastReplay { get; private set; }
@@ -842,17 +843,23 @@ public sealed partial class LmModule : IAsyncDisposable
     public async Task ApplyAsync(LmSettings s, CancellationToken ct = default)
     {
         await _switch.WaitAsync(ct);
-        try
-        {
-            await StopNodeAsync();
-            _settings = s.Clone();
-            LastRelayOptions = null;
-            SharesCabAddress = false;
-            LastExePath = null;
-            ExeReadyAt = null;
-            _hub = null;
-            if (s.Mode == LmMode.Off) { Set(LmState.Off, "LM is off (set to Off). Another LM can run on this network."); return; }
+        try { await ApplyLockedAsync(s, ct); }
+        finally { _switch.Release(); }
+    }
 
+    private async Task ApplyLockedAsync(LmSettings s, CancellationToken ct, ReplayViewer? viewer = null)
+    {
+        await StopNodeAsync();
+        _viewer = viewer;
+        _settings = s.Clone();
+        LastRelayOptions = null;
+        SharesCabAddress = false;
+        LastExePath = null;
+        ExeReadyAt = null;
+        _hub = null;
+        if (s.Mode == LmMode.Off) Set(LmState.Off, "LM is off (set to Off). Another LM can run on this network.");
+        else
+        {
             IReadOnlyList<LmLanCandidate> adapters;
             IReadOnlyList<LmFolderLan> folders;
             try { adapters = Adapters() ?? Array.Empty<LmLanCandidate>(); } catch { adapters = Array.Empty<LmLanCandidate>(); }
@@ -968,8 +975,6 @@ public sealed partial class LmModule : IAsyncDisposable
                 TrafficLogDir = s.TrafficLog ? Path.Combine(_dataDir, "logs") : null,
                 ReplayRejectDir = Path.Combine(_dataDir, "replay-rejected"),
                 ReplaySaved = r => { LastReplay = r; try { Changed?.Invoke(); } catch { } },
-                // [EXV-51] Watch a replay: offer this one replay to a cab that boots (null = normal LM).
-                WatchReplayBody = WatchReplayBody,
                 LmSettings = WithKeepNames(s.BootSettings, folders),
                 SeatConflict = string.Equals(s.SeatConflict, "replace", StringComparison.OrdinalIgnoreCase) ? SeatConflictPolicy.Replace : SeatConflictPolicy.Keep,
                 AllowedCabs = (s.AllowCabs is { Count: > 0 } list) ? new CabAllowList(list.Select(IPAddress.Parse)) : new CabAllowList(),
@@ -1004,25 +1009,65 @@ public sealed partial class LmModule : IAsyncDisposable
                 ? $"Stand-in LM running on {lan}, relaying to the hub (port {s.HubPort}). Cabs use LM IP {lan}.{share}{why}"
                 : $"Stand-in LM running on {lan} (local). Cabs use LM IP {lan}.{share}{why}");
         }
+    }
+
+    public async Task<string?> WatchAsync(string folder, string gameFolder, string file, CancellationToken ct = default)
+    {
+        await _switch.WaitAsync(ct);
+        try
+        {
+            if (Viewer is not null) return "Stop watching before selecting another replay.";
+            var exe = Path.GetFullPath(Path.Combine(gameFolder, LmSettings.OfficialExeName));
+            if (!File.Exists(exe)) return $"Watch needs {LmSettings.OfficialExeName} in {folder}.";
+            if (_exePid is not null || ExeHost.Find(exe).Count != 0)
+                return "Stop the running LM program before watching a replay.";
+            if (Status().Cabs > 0) return "Disconnect the cabs before watching a replay.";
+            var path = ReplayStore.FilePath(gameFolder, file);
+            if (path is null) return "That replay isn't there.";
+            try
+            {
+                new ReplayStoreWriter(gameFolder).SelectForWatch(file, ReplayStore.ReadFile(path), Path.Combine(_dataDir, "replay-backups"));
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or Svd1Exception or ReplayFormatException
+                or JsonException or FormatException or InvalidOperationException)
+            {
+                return "Couldn't prepare the local replay: " + ex.Message;
+            }
+
+            var watch = new ReplayViewer(folder, file, Settings, _state == LmState.Running);
+            var official = Settings;
+            official.Mode = LmMode.Official;
+            official.OneLmPerCab = false;
+            official.OfficialExePath = exe;
+            await ApplyLockedAsync(official, CancellationToken.None, watch);
+            if (_state == LmState.Running && _exePid is int pid && ExeHost.IsRunning(pid)) return null;
+            var error = _state == LmState.Running ? "The official LM exited at startup." : _message;
+            return await RestoreViewerLockedAsync(watch) is { } why ? $"{error} {why}" : error;
+        }
         finally { _switch.Release(); }
     }
 
-    /// <summary>[EXV-51] Turns "watch a replay" on (a body) or off (null) on the built-in LM. Restarts the built-in LM so the
-    /// new offer applies, unless the caller says not to. The caller checks first that no cab is running. Returns null when
-    /// done, or a plain one-line reason when this LM can't offer replays (Off, or an external LM program).</summary>
-    public async Task<string?> SetWatchReplayAsync(byte[]? body, bool restart = true, CancellationToken ct = default)
+    public async Task<string?> StopWatchingAsync(bool onlyIfExited = false)
     {
-        var mode = _settings.Mode;
-        if (body is not null && mode is not (LmMode.Local or LmMode.Relay))
-            return mode == LmMode.Off
-                ? "The built-in stand-in LM is off. Start it on the Cabs page, then press Watch again."
-                : "Watching a replay needs the built-in stand-in LM. The LM set on the Cabs page is another program.";
-        var same = ReferenceEquals(WatchReplayBody, body);
-        WatchReplayBody = body;
-        foreach (var m in _fleet) m.Lm.WatchReplayBody = body;
-        if (!restart || same) return null;
-        if (_state == LmState.Running && mode is LmMode.Local or LmMode.Relay) await ApplyAsync(_settings.Clone(), ct);
-        else foreach (var m in _fleet) if (m.Lm._state == LmState.Running) await m.Lm.ApplyAsync(m.Lm._settings.Clone(), ct);
+        await _switch.WaitAsync();
+        try
+        {
+            if (_viewer is not { } watch) return null;
+            if (onlyIfExited && _exePid is int pid && ExeHost.IsRunning(pid)) return null;
+            return await RestoreViewerLockedAsync(watch);
+        }
+        finally { _switch.Release(); }
+    }
+
+    private async Task<string?> RestoreViewerLockedAsync(ReplayViewer watch)
+    {
+        if (watch.Restart)
+        {
+            await ApplyLockedAsync(watch.Previous, CancellationToken.None);
+            return _state == LmState.Running ? null : "Couldn't restart the previous LM: " + _message;
+        }
+        await StopNodeAsync();
+        Set(LmState.Off, "LM stopped.");
         return null;
     }
 
@@ -1040,7 +1085,16 @@ public sealed partial class LmModule : IAsyncDisposable
         var n = _node; _node = null;
         if (n is not null) await n.DisposeAsync();
         _boost?.Dispose(); _boost = null;
-        StopExe();
+        if (_viewer is { } watch)
+        {
+            if (_exePid is int pid && LastExePath is { } exe && ExeHost.Find(exe).Contains(pid)) ExeHost.Stop(pid);
+            _exePid = null;
+            LastExePath = null;
+            ExeReadyAt = null;
+            _settings = watch.Previous;
+            _viewer = null;
+        }
+        else StopExe();
         ReleaseLock();
     }
 
@@ -1150,6 +1204,11 @@ public sealed partial class LmModule : IAsyncDisposable
         var already = ExeHost.Find(exe);
         if (already.Count > 0)
         {
+            if (_viewer is not null)
+            {
+                Set(LmState.Error, "Close the existing official LM before watching a replay.", "warn");
+                return;
+            }
             _exePid = already[0];
             ExeReadyAt = DateTimeOffset.UtcNow;
             Set(LmState.Running, $"{label} is already running. Cabs use LM IP {ip ?? "(set in that program's settings)"}.");

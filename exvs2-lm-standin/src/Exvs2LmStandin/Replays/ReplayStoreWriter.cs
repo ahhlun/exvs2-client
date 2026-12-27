@@ -141,7 +141,24 @@ public sealed class ReplayStoreWriter
         catch { try { File.Delete(tmp); } catch { } throw; }
     }
 
-    private bool AddToList(string name, DateTimeOffset saved, Dictionary<string, JsonElement> data, out string? why)
+    /// <summary>Put an existing local replay first without copying the bin or evicting another entry.</summary>
+    public void SelectForWatch(string name, byte[] file, string backupDir)
+    {
+        if (Path.GetFileName(name) != name || !name.EndsWith(".bin", StringComparison.OrdinalIgnoreCase))
+            throw new ArgumentException("Expected a replay file name.", nameof(name));
+        var replay = ReplayPayload.Parse(Svd1.Json(Svd1.Unwrap(file)));
+        if (replay is not { Wrapped: false }) throw new Svd1Exception("Not a saved battle replay.");
+        var saved = SaveTime(replay.Data) ?? throw new Svd1Exception("Missing replay save time.");
+        lock (Gate)
+        {
+            if (!SameBytes(Path.Combine(StoreDir, name), file)) throw new IOException("The replay changed. Refresh Replays.");
+            if (!AddToList(name, saved, replay.Data, out var why, backupDir))
+                throw new Svd1Exception(why ?? "Couldn't select this replay.");
+        }
+    }
+
+    private bool AddToList(string name, DateTimeOffset saved, Dictionary<string, JsonElement> data, out string? why,
+        string? watchBackup = null)
     {
         why = null;
         var listPath = Path.Combine(StoreDir, ListFile);
@@ -163,6 +180,7 @@ public sealed class ReplayStoreWriter
                 if (!doc.RootElement.TryGetProperty("storage", out var st) || st.ValueKind != JsonValueKind.Object) { why = "the replay list has no storage"; return false; }
                 var count = 0;
                 if (st.TryGetProperty(ListPrefix + "size", out var sz) && sz.TryGetProperty("value", out var szv) && szv.TryGetInt32(out var c)) count = c;
+                else if (watchBackup is not null) { why = "Missing replay list size."; return false; }
                 if (count < 0 || count > 100_000) { why = "the replay list size is wrong"; return false; }
                 for (var i = 0; i < count; i++) old.Add(new Dictionary<string, JsonElement>(StringComparer.Ordinal));
                 foreach (var p in st.EnumerateObject())
@@ -190,12 +208,33 @@ public sealed class ReplayStoreWriter
             if (k.StartsWith("m_GameVersion.", StringComparison.Ordinal) || k.StartsWith("m_BattleInfo.", StringComparison.Ordinal)) entry[k] = v;
         if (data.TryGetValue("m_SaveTimeUTC", out var st0)) entry["m_SaveTimePosixUTC"] = st0;
 
+        if (watchBackup is not null)
+        {
+            var index = -1;
+            for (var i = 0; i < old.Count; i++)
+            {
+                if (!old[i].TryGetValue("m_FileName", out var f)) throw new Svd1Exception("Missing replay list file name.");
+                if (string.Equals(ListedName(f), name, StringComparison.OrdinalIgnoreCase)) index = i;
+            }
+            if (index == 0) return true;
+            if (index > 0)
+            {
+                entry = old[index];
+                old.RemoveAt(index);
+            }
+            else if (old.Count >= MaxListEntries) { why = "The replay list is full. No entry was removed."; return false; }
+        }
         var entries = new List<Dictionary<string, JsonElement>> { entry };
-        entries.AddRange(old.Take(Math.Max(0, MaxListEntries - 1)));
+        entries.AddRange(watchBackup is null ? old.Take(Math.Max(0, MaxListEntries - 1)) : old);
 
         var json = Serialize(formatVersion, entries);
         var file = Svd1.Wrap(Svd1.Body(json));
-        if (oldBytes is not null) Backup(oldBytes);
+        if (oldBytes is not null && watchBackup is not null)
+        {
+            Directory.CreateDirectory(watchBackup);
+            WriteAtomic(Path.Combine(watchBackup, $"watch-{Guid.NewGuid():N}.json"), oldBytes, overwrite: false);
+        }
+        else if (oldBytes is not null) Backup(oldBytes);
         WriteAtomic(listPath, file, overwrite: true);
         return true;
     }
@@ -272,10 +311,16 @@ public sealed class ReplayStoreWriter
         for (var i = 0; i < n; i++)
         {
             if (!st.TryGetProperty($"{ListPrefix}[{i}].m_FileName", out var f)) { r.Add(""); continue; }
-            var raw = Convert.FromBase64String(f.GetProperty("value").GetString() ?? "");
-            var end = Array.IndexOf(raw, (byte)0);
-            r.Add(Path.GetFileName(Encoding.UTF8.GetString(raw, 0, end < 0 ? raw.Length : end)));
+            r.Add(ListedName(f));
         }
         return r;
+    }
+
+    private static string ListedName(JsonElement f)
+    {
+        if (!f.TryGetProperty("value", out var v)) throw new Svd1Exception("Invalid replay list file name.");
+        var raw = Convert.FromBase64String(v.GetString() ?? "");
+        var end = Array.IndexOf(raw, (byte)0);
+        return Path.GetFileName(Encoding.UTF8.GetString(raw, 0, end < 0 ? raw.Length : end).Replace('\\', '/'));
     }
 }

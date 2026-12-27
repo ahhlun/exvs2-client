@@ -1767,7 +1767,11 @@ public sealed class ClientRuntime : IAsyncDisposable, Exvs2.CardServer.Local.Upd
             try { await PresenceTickAsync(); } catch (OperationCanceledException) { break; }
             // [2026-11-22 tag keys] get / renew this Client's own key for the servers in use
             try { await TagKeys.TickAsync(_cts.Token); } catch (OperationCanceledException) { break; } catch (Exception ex) { Log.Warn("settings", "Tag key check failed: " + ex.GetType().Name); }
-            if (Lm.OtherLmSeenWhileRunning && Lm.Status().State == LmState.Running)
+            if (Lm.Viewer is not null)
+            {
+                if (await Lm.StopWatchingAsync(onlyIfExited: true) is { } why) Log.Warn("replays", why);
+            }
+            else if (Lm.OtherLmSeenWhileRunning && Lm.Status().State == LmState.Running)
             {
                 await Lm.StopAsync();
                 Log.Warn("lm", "Another LM appeared on the LAN; the built-in LM switched off to avoid 21-11. Use Settings to start it again after the other LM is closed.");
